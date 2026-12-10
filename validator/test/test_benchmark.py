@@ -5,10 +5,23 @@ from unittest.mock import patch
 
 import pytest
 
-from validator.benchmark import generate_synthetic_dataset, main, run_benchmark
+from validator.benchmark import (
+    generate_synthetic_dataset,
+    main,
+    profile_bundler_and_validator,
+    run_benchmark,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+# Deterministic regression ceilings for 200 synthetic datafiles + 30 resources
+# (baseline master: ~240k bundler calls, ~334k validator calls;
+#  optimized: ~126k bundler calls / ~0.75 MB, ~38k validator calls / ~0.17 MB).
+_MAX_BUNDLER_CALLS = 180_000
+_MAX_VALIDATOR_CALLS = 80_000
+_MAX_BUNDLER_PEAK_BYTES = 4 * 1024 * 1024
+_MAX_VALIDATOR_PEAK_BYTES = 2 * 1024 * 1024
 
 
 def test_synthetic_benchmark_runs_cleanly(tmp_path: Path) -> None:
@@ -28,6 +41,8 @@ def test_synthetic_benchmark_runs_cleanly(tmp_path: Path) -> None:
     assert report.bundle_bytes > 0
     assert report.bundler.median_s >= 0
     assert report.validator.median_s >= 0
+    assert report.bundler_profile.total_calls > 0
+    assert report.validator_profile.total_calls > 0
 
 
 def test_benchmark_main_json_and_threshold_failure() -> None:
@@ -54,3 +69,21 @@ def test_benchmark_main_json_and_threshold_failure() -> None:
     payload = json.loads(out.getvalue())
     assert payload["num_datafiles"] == 20  # ruff: ignore[magic-value-comparison]
     assert "FAIL: bundler median" in err.getvalue()
+
+
+def test_performance_regression_budget(tmp_path: Path) -> None:
+    """Guard against hardware-independent call-count and peak-memory regressions."""
+    s_dir, gql_file, d_dir, r_dir = generate_synthetic_dataset(
+        tmp_path, num_datafiles=200, num_resources=30
+    )
+    bundler_profile, validator_profile = profile_bundler_and_validator(
+        schema_dir=s_dir,
+        graphql_schema_file=gql_file,
+        data_dir=d_dir,
+        resource_dir=r_dir,
+    )
+
+    assert bundler_profile.total_calls <= _MAX_BUNDLER_CALLS
+    assert validator_profile.total_calls <= _MAX_VALIDATOR_CALLS
+    assert bundler_profile.peak_bytes <= _MAX_BUNDLER_PEAK_BYTES
+    assert validator_profile.peak_bytes <= _MAX_VALIDATOR_PEAK_BYTES
