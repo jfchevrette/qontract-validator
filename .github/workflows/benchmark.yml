@@ -1,0 +1,101 @@
+name: Benchmark
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: head
+          persist-credentials: false
+
+      - name: Check out PR base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Run benchmark on PR head
+        working-directory: head
+        run: |
+          mkdir -p ../bench-artifact
+          uv sync --frozen --no-group dev
+          uv run python -m validator.benchmark --json --runs 3 > ../bench-artifact/head-bench.json
+
+      - name: Run benchmark on PR base
+        working-directory: base
+        run: |
+          if [ -f validator/benchmark.py ]; then
+            uv sync --frozen --no-group dev
+            uv run python -m validator.benchmark --json --runs 3 > ../bench-artifact/base-bench.json
+          fi
+
+      - name: Record PR number and job summary
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          artifact_dir = Path("bench-artifact")
+          (artifact_dir / "pr-number.txt").write_text(
+              os.environ["PR_NUMBER"].strip(), encoding="utf-8"
+          )
+          head = json.loads((artifact_dir / "head-bench.json").read_text(encoding="utf-8"))
+          base_path = artifact_dir / "base-bench.json"
+          lines = [
+              "### Benchmark (synthetic dataset)",
+              "",
+              f"Dataset: {head['num_schemas']} schemas, {head['num_datafiles']} datafiles, "
+              f"{head['num_resources']} resources ({head['bundle_bytes'] / (1024 * 1024):.2f} MB)",
+              "",
+          ]
+          if base_path.exists():
+              base = json.loads(base_path.read_text(encoding="utf-8"))
+              lines.extend([
+                  "| Metric | Base (median) | PR (median) | Delta |",
+                  "| --- | ---: | ---: | ---: |",
+              ])
+              for key, label in [
+                  ("bundler", "bundler"),
+                  ("validator", "validator"),
+                  ("bundler_validate", "bundle+validate"),
+              ]:
+                  b = base[key]["median_s"]
+                  h = head[key]["median_s"]
+                  pct = ((h - b) / b * 100.0) if b else 0.0
+                  lines.append(f"| `{label}` | {b:.3f}s | {h:.3f}s | {pct:+.1f}% |")
+          else:
+              lines.extend([
+                  "| Metric | PR (median) |",
+                  "| --- | ---: |",
+                  f"| `bundler` | {head['bundler']['median_s']:.3f}s |",
+                  f"| `validator` | {head['validator']['median_s']:.3f}s |",
+                  f"| `bundle+validate` | {head['bundler_validate']['median_s']:.3f}s |",
+              ])
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+      - name: Upload benchmark JSON artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-report
+          path: |
+            bench-artifact/head-bench.json
+            bench-artifact/base-bench.json
+            bench-artifact/pr-number.txt
+          retention-days: 1
